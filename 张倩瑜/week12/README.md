@@ -12,6 +12,16 @@
   4. **AI建设**：智算中心、芯片/算力基础设施、能源保障与国家级 AI 投资
 - **默认模型**：全部 Agent（主 Agent 规划、12 个国家 Subagent、主 Agent 汇总对比）**默认均调用 DeepSeek API**（`https://api.deepseek.com`，默认模型 `deepseek-v4-flash`，可通过 `LLM_MODEL` 环境变量覆写，如 `deepseek-chat`）。
 
+## 新闻来源限制
+
+每国只使用 `common/countries.py` 中列出的本国媒体及其子域名。Google News 和 Bing 只用于发现候选；程序从 Google RSS 的发布者网址或 Bing 原文网址核对域名，不能仅凭媒体名、国家后缀或搜索地区判定归属。
+
+检索语言：中国中文，美国和英国英语，俄罗斯俄语，日本日语，法国法语，奥地利德语，肯尼亚斯瓦希里语和英语（均为官方语言），印度印地语，土耳其土耳其语，印度尼西亚印尼语，阿联酋阿拉伯语。
+
+程序用 Lingua 在本地识别原文标题和采用的 Bing 摘要。Google 的聚合摘要可能混入其他媒体，故不采用。无法确认来源或语言时舍弃；没有合格条目时标注缺口，不用其他国家的新闻补齐。该检查针对 RSS 可见内容，不抓取全文，也不鉴别转载稿的最初作者。
+
+DeepSeek 用中文分析，引用编号对应的媒体名、日期、域名和语种由代码回填。`citations` 保留原文标题和链接。`--offline` 仍联网并使用相同筛选规则，直接列出原文标题。已生成的历史报告不会自动重筛。
+
 ## 快速运行
 
 在 `张倩瑜/week12` 目录下执行：
@@ -36,6 +46,9 @@ python serve.py
 
 # 5) 无密钥离线冒烟测试（仍检索真实新闻，仅用确定性规则代替 LLM，且第 1 稿刻意演示审查退回重写）
 python multi_agent/run_team.py --offline
+
+# 6) 来源和语种回归测试（不联网，不调用真实模型）
+python -m unittest discover -s tests -v
 ```
 
 ## 目录结构
@@ -45,7 +58,7 @@ week12/
 ├── common/
 │   ├── paths.py            项目路径统一管理
 │   ├── llm_client.py       DeepSeek / OpenAI 兼容客户端（支持 .env 与并发调用）
-│   └── countries.py        12 国画像、4 大 AI 关注维度与双语检索词模板
+│   └── countries.py        12 国媒体域名清单、当地语言与四维检索词
 ├── tools/
 │   ├── base.py             统一工具返回结构 {ok, content, error_type, latency_ms}
 │   └── news_tools.py       Google News RSS + Bing News RSS 实时新闻检索工具（免搜索 Key）

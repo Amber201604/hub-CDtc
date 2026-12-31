@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import json
-import re
 
 from langgraph.types import Send
 
@@ -26,6 +25,7 @@ from common.countries import (
     match_country,
 )
 from multi_agent.state import MainState
+from multi_agent.subagent import source_label
 
 MAX_LOOPS = 2
 
@@ -54,15 +54,11 @@ PLAN_SYSTEM_PROMPT = """你是「多国 AI 新闻调研小组」的主 Agent 规
 
 AGGREGATOR_SYSTEM_PROMPT = """你是「多国 AI 新闻调研小组」的主 Agent（汇总与跨国对比专家）。
 你收到了各个独立派生国家 Subagent 回传的结构化调研结论与媒体出处。
-请基于这些真实回传的结论，撰写一份专业、客观、可核查的跨国 AI 动态汇总与横向对比报告。
-
-严格遵守以下硬性格式与内容规则（下游确定性审查节点会逐条核验）：
-1. 必须覆盖所有已成功回传报告的国家（原文出现其标准中文国名）；
-2. 必须覆盖本次请求的全部核心维度：{focus_labels}；
-3. 必须包含一张 Markdown 跨国四维对比总表（使用 `|` 语法，表头为：`| 国家 | 区域 | AI安全 | AI国防应用 | AI民生就业 | AI建设 |`）；
-4. 正文中每一条以 `- ` 开头的结论行，行尾都必须包含「（来源：…）」标注具体媒体来源与日期（或多国 Subagent 汇总出处，如 `（来源：Reuters 2026-12-20；新华社 2026-12-18）`）；
-5. 只能使用各国 Subagent 回传的真实事实与来源，禁止编造新闻、数字或未出现的事件；对未命中或异常的维度/国家在「检索缺口」小节如实说明；
-6. 突出**跨国横向对比**：揭示不同国家/梯队在 AI 安全治理模式、国防军事化程度、民生就业冲击与应对、算力与 AI 基建投入上的核心异同。"""
+请从各国本地媒体报道中提炼核心摘要，并逐维度用中文比较各国异同：{focus_labels}。
+只能使用回传的事实，不把报道数量当作发展水平。每条结论必须列出支持它的所有新闻编号，
+例如「来源：JP2 · …」的编号是 JP2。各国事实只能引用本国对应维度的编号。资料不足时留空数组。
+只输出 JSON 对象，键为 summary 及本次各维度键，值为数组，每项格式为
+{{"text":"中文比较结论","ids":["编号1","编号2"]}}。不要自行写出处、链接或表格，程序会据编号生成。"""
 
 
 def _parse_json(text: str | None) -> dict | None:
@@ -256,23 +252,51 @@ def _refusal_reason(state: MainState, reports: list[dict]) -> str:
         )
     usable = [r for r in reports if r.get("status") == "ok" and r.get("news_count", 0) > 0]
     if not usable:
-        return "全部派生国家 Subagent 本次均未检索到有效公开 AI 新闻（可能因网络不通或检索超时），无法生成对比报告。"
+        return "未取得符合本国媒体和当地语言要求的可引用 AI 报道，无法生成对比报告。"
     return ""
 
 
-def _offline_aggregate_draft(state: MainState, reports: list[dict]) -> str:
-    """
-    离线测试模式的确定性汇总对比稿：
-      - 第 1 稿（loop_count == 0）刻意让第一条结论缺少「来源」，用于演示规则审查退回与条件边重写；
-      - 第 2 稿补齐所有出处、完整四维对比总表与分维度横向对比。
-    """
+def _render_report(state: MainState, reports: list[dict], analysis: dict | None = None) -> str:
+    """两个模式共用经过筛选的国家表、报道和缺口。模型只补充有出处的比较结论。"""
     scope = state["scope"]
     focus_keys = scope["focus_keys"]
     ok_reports = [r for r in reports if r.get("status") == "ok"]
     err_reports = [r for r in reports if r.get("status") != "ok"]
 
+    sources = {c["id"]: c for r in reports for c in r["citations"]}
+
+    def comparisons(key: str) -> list[str]:
+        rows = (analysis or {}).get(key)
+        result = []
+        if not isinstance(rows, list):
+            return result
+        for row in rows:
+            if not isinstance(row, dict) or not isinstance(row.get("text"), str):
+                continue
+            text = " ".join(row["text"].split())
+            ids = row.get("ids")
+            if not text or "来源" in text or "://" in text or not isinstance(ids, list) or not ids:
+                continue
+            if not all(isinstance(i, str) and i in sources for i in ids):
+                continue
+            if key != "summary" and any(sources[i]["dimension"] != key for i in ids):
+                continue
+            attributed = {sources[i]["source_country"] for i in ids}
+            # 先识别长国名，避免把“印度尼西亚”的引用也算给“印度”。
+            mentioned = text
+            for report in sorted(reports, key=lambda r: len(r["country"]), reverse=True):
+                name = report["country"]
+                if name in mentioned and COUNTRY_BY_NAME[name].code not in attributed:
+                    break
+                mentioned = mentioned.replace(name, "")
+            else:
+                labels = "；".join(f"{i} · {source_label(sources[i])}" for i in dict.fromkeys(ids))
+                result.append(f"- {text}（来源：{labels}）")
+        return result
+
+    mode = "本国媒体 · 当地语言" if state["live"] else "本国媒体 · 当地语言 · 离线模式"
     lines: list[str] = [
-        f"# 全球 {len(reports)} 国 AI 动态汇总与横向对比报告（离线模式）",
+        f"# 全球 {len(reports)} 国 AI 动态汇总与横向对比报告（{mode}）",
         "",
         "## 一、核心执行摘要",
     ]
@@ -280,17 +304,16 @@ def _offline_aggregate_draft(state: MainState, reports: list[dict]) -> str:
         f"- 本次主 Agent 并行派生 {len(reports)} 个互不干扰的独立国家 Subagent，"
         f"成功回收 {len(ok_reports)} 个国家的公开 AI 新闻报告，重点覆盖 {'、'.join(scope['focus_labels'])}。"
     )
-    if state["loop_count"] == 0:
+    if not state["live"] and state["loop_count"] == 0:
         # 故意漏掉「来源」，触发 reviewer 退回重写
         lines.append(first_bullet)
     else:
         lines.append(first_bullet + "（来源：各国 Subagent 实时新闻汇总）")
 
-    lines.append(
-        "- 从横向对比看，中美在算力基建与国防 AI 投入上呈现双极引领，欧洲国家（英国、法国、奥地利）高度聚焦安全合规与治理框架，"
-        "阿联酋、印度、土耳其、印度尼西亚、肯尼亚等国正加速结合主权算力、特色国防与就业再培训推进 AI 落地。"
-        "（来源：12 国 Subagent 公开新闻综合）"
-    )
+    sections = {key: comparisons(key) for key in ["summary", *focus_keys]}
+    if state["live"] and not any(sections.values()):
+        lines.append("主 Agent 未返回带有效本地来源编号的分析，以下仅列各国核对后的报道。")
+    lines.extend(sections["summary"])
 
     lines.extend([
         "",
@@ -315,6 +338,7 @@ def _offline_aggregate_draft(state: MainState, reports: list[dict]) -> str:
     for k in focus_keys:
         dim = DIMENSION_BY_KEY[k]
         lines.append(f"\n### {dim.label}")
+        lines.extend(sections[k])
         hits = 0
         for r in ok_reports:
             d = (r.get("dimensions") or {}).get(k)
@@ -335,7 +359,7 @@ def _offline_aggregate_draft(state: MainState, reports: list[dict]) -> str:
     for r in ok_reports:
         if r.get("gaps"):
             lines.append(
-                f"- {r['country']} 存在部分维度缺口：{'；'.join(r['gaps'][:2])}。（来源：{r['country']} Subagent 回传）"
+                f"- {r['country']} 存在部分维度缺口：{'；'.join(r['gaps'])}。（来源：{r['country']} Subagent 回传）"
             )
             gaps_any = True
     if not gaps_any:
@@ -356,7 +380,7 @@ def _live_aggregate_draft(state: MainState, reports: list[dict]) -> tuple[str, d
             d = (r.get("dimensions") or {}).get(k, {})
             label = DIMENSION_BY_KEY[k].label
             findings = d.get("findings") or ["（无命中）"]
-            dim_lines.append(f"  - {label} [{d.get('status', 'gap')}]：{' ； '.join(findings)}")
+            dim_lines.append(f"  - {label} ({k}) [{d.get('status', 'gap')}]：{' ； '.join(findings)}")
         gap_line = f"  - 缺口：{'；'.join(r['gaps'])}" if r.get("gaps") else ""
         blocks.append(
             f"### {r['country']}（{r['region']}，状态={r['status']}，新闻数={r['news_count']}）\n"
@@ -393,7 +417,9 @@ def _live_aggregate_draft(state: MainState, reports: list[dict]) -> tuple[str, d
         temperature=0.0,
         timeout=120.0,
     )
-    return (msg.content or "").strip(), usage
+    analysis = _parse_json(msg.content)
+    draft = _render_report(state, reports, analysis)
+    return draft, usage
 
 
 def aggregator(state: MainState) -> dict:
@@ -419,7 +445,7 @@ def aggregator(state: MainState) -> dict:
         })
         mode_tag = "DeepSeek 汇总对比"
     else:
-        draft = _offline_aggregate_draft(state, reports)
+        draft = _render_report(state, reports)
         mode_tag = "离线规则汇总"
 
     return {
@@ -445,6 +471,8 @@ def reviewer(state: MainState) -> dict:
 
     if not refusal:
         reports = _ordered_reports(state)
+        if "主 Agent 未返回带有效本地来源编号的分析" in draft:
+            issues.append("请按指定 JSON 格式输出分析，每项 ids 均需引用对应国家和维度的现有新闻编号")
         ok_countries = [r["country"] for r in reports if r.get("status") == "ok" and r.get("news_count", 0) > 0]
         for c in ok_countries:
             if c not in draft:

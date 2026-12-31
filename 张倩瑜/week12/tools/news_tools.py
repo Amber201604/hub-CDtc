@@ -1,9 +1,7 @@
 """
 实时新闻检索工具（供各个派生国家 Subagent 独立调用）。
 
-数据源：
-  1. Google News RSS（免 API Key，覆盖中英文国际与本土媒体，支持复杂布尔检索词）
-  2. Bing News RSS（作为兜底补充）
+Google News 和 Bing 只负责发现候选。两路都要通过本国媒体域名和原文语种校验。
 
 设计要点：
   - 每个 Subagent 只检索自己负责国家的新闻，使用统一工具返回结构 {ok, content, error_type, latency_ms, data}；
@@ -19,13 +17,16 @@ import re
 import threading
 import time
 import xml.etree.ElementTree as ET
-from urllib.parse import quote_plus
+from urllib.parse import parse_qs, urlsplit
 
 import requests
+from lingua import Language, LanguageDetectorBuilder
 
 from common.countries import (
     COUNTRY_BY_NAME,
     DIMENSION_BY_KEY,
+    LOCAL_TERMS,
+    CountryProfile,
     build_search_queries,
     match_country,
 )
@@ -41,12 +42,20 @@ _HEADERS = {
 }
 _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"\s+")
+# 在同一检测器中让不同语种竞争，不能只加载目标语言；无法明确区分时舍弃。
+_DETECTOR = LanguageDetectorBuilder.from_languages(
+    Language.CHINESE, Language.JAPANESE, Language.RUSSIAN, Language.UKRAINIAN,
+    Language.ENGLISH, Language.FRENCH, Language.GERMAN, Language.SWAHILI,
+    Language.HINDI, Language.MARATHI, Language.TURKISH, Language.INDONESIAN,
+    Language.MALAY, Language.ARABIC, Language.PERSIAN, Language.URDU,
+    Language.SPANISH, Language.PORTUGUESE, Language.ITALIAN, Language.DUTCH,
+).with_minimum_relative_distance(0.15).build()
 
 SEARCH_NEWS_TOOL_SCHEMA = {
     "type": "function",
     "function": {
         "name": "search_country_news",
-        "description": "按国家与关注维度检索最新 AI 相关公开新闻（返回标题、媒体来源、发布日期、摘要与链接）。",
+        "description": "只检索该国媒体以当地语言发布的 AI 新闻，返回原文标题、媒体域名、语种、日期和链接。",
         "parameters": {
             "type": "object",
             "properties": {
@@ -58,7 +67,7 @@ SEARCH_NEWS_TOOL_SCHEMA = {
                 },
                 "custom_query": {
                     "type": "string",
-                    "description": "可选自定义补充检索词（英文或中文）",
+                    "description": "可选本地语言补充检索词，不改变媒体与语种限制",
                 },
                 "top_k": {
                     "type": "integer",
@@ -108,76 +117,97 @@ def _split_title_and_source(title: str, explicit_source: str) -> tuple[str, str]
     return clean_title, source or "未知媒体"
 
 
-def _fetch_google_news_rss(query: str, lang: str = "en", timeout: float = 10.0) -> list[dict]:
-    if lang == "zh":
-        url = (
-            "https://news.google.com/rss/search?q="
-            + quote_plus(query)
-            + "&hl=zh-CN&gl=CN&ceid=CN:zh-Hans"
-        )
+def _host(url: str) -> str:
+    try:
+        part = urlsplit(url)
+        if part.scheme in ("http", "https") and not part.username and "\\" not in part.netloc:
+            return (part.hostname or "").rstrip(".")
+    except ValueError:
+        pass
+    return ""
+
+
+def _local_domain(url: str, country: CountryProfile) -> str:
+    host = _host(url)
+    return next((d for d in country.media_domains if host == d or host.endswith("." + d)), "")
+
+
+def _language(text: str) -> str:
+    if sum(ch.isalpha() for ch in text) < 5:
+        return ""
+    detected = _DETECTOR.detect_language_of(text)
+    return detected.iso_code_639_1.name.lower() if detected else ""
+
+
+def _matches(text: str, alternatives: str) -> bool:
+    """RSS 命中有时只因网页其他位置含有关键词，要求新闻本身也有相关内容。"""
+    for phrase in alternatives.lower().replace('"', '').split(" or "):
+        if phrase in ("ai", "ia", "ki", "ии"):
+            if re.search(rf"(?<![a-zа-я]){phrase}(?![a-zа-я])", text):
+                return True
+        elif phrase in text:
+            return True
+    return False
+
+
+def _parse_item(node: ET.Element, country: CountryProfile, lang: str, engine: str) -> dict | None:
+    link = (node.findtext("link") or "").strip()
+    if engine == "google":
+        # 聚合链接不代表媒体归属。Google 的 description 可能拼接多家媒体，不能当作单篇摘要。
+        publisher = node.find("source")
+        if publisher is None:
+            return None
+        domain = _local_domain(publisher.get("url", ""), country)
+        if not link.startswith("https://news.google.com/rss/articles/") and _local_domain(link, country) != domain:
+            return None
+        source = publisher.text
+        snippet = ""
     else:
-        url = (
-            "https://news.google.com/rss/search?q="
-            + quote_plus(query)
-            + "&hl=en-US&gl=US&ceid=US:en"
-        )
-    with _HTTP_SEM:
-        resp = requests.get(url, headers=_HEADERS, timeout=timeout)
-    resp.raise_for_status()
-    root = ET.fromstring(resp.text)
-    items: list[dict] = []
-    for node in root.findall(".//item")[:20]:
-        raw_title = node.findtext("title") or ""
-        src_el = node.find("source")
-        explicit_src = (src_el.text if src_el is not None and src_el.text else "") or ""
-        title, source = _split_title_and_source(raw_title, explicit_src)
-        link = (node.findtext("link") or "").strip()
-        pub_date, ts = _parse_date(node.findtext("pubDate"))
+        # Bing 的 News:Source 命名空间随查询变化，媒体域名取原文链接，不信任显示名。
+        if _host(link) in ("www.bing.com", "bing.com"):
+            link = parse_qs(urlsplit(link).query).get("url", [""])[0]
+        domain = _local_domain(link, country)
+        source = node.findtext("{*}Source")
         snippet = _clean_html(node.findtext("description"))
-        if not title:
-            continue
-        items.append({
-            "title": title,
-            "source": source,
-            "pub_date": pub_date,
-            "timestamp": ts,
-            "link": link,
-            "snippet": snippet,
-            "lang": lang,
-            "engine": "google_news_rss",
-        })
-    return items
+
+    if not domain or lang not in country.languages:
+        return None
+    title, source = _split_title_and_source(node.findtext("title") or "", source or domain)
+    if _language(title) != lang:
+        return None
+    if snippet and _language(snippet) != lang:
+        return None
+    pub_date, ts = _parse_date(node.findtext("pubDate"))
+    return {
+        "title": title, "source": source, "source_domain": domain, "source_country": country.code,
+        "pub_date": pub_date, "timestamp": ts, "link": link, "snippet": snippet,
+        "lang": lang, "engine": f"{engine}_news_rss",
+    }
 
 
-def _fetch_bing_news_rss(query: str, lang: str = "en", timeout: float = 10.0) -> list[dict]:
-    mkt = "zh-CN" if lang == "zh" else "en-US"
-    url = f"https://www.bing.com/news/search?q={quote_plus(query)}&format=rss&mkt={mkt}"
+def _fetch_rss(engine: str, country: CountryProfile, query: str, lang: str,
+               dimension: str, timeout: float) -> list[dict]:
+    locale = f"{lang}-{country.code}"
+    if engine == "google":
+        url = "https://news.google.com/rss/search"
+        edition = "zh-Hans" if lang == "zh" else lang
+        params = {"q": query, "hl": locale, "gl": country.code, "ceid": f"{country.code}:{edition}"}
+    else:
+        url = "https://www.bing.com/news/search"
+        params = {"q": query, "format": "rss", "mkt": locale}
     with _HTTP_SEM:
-        resp = requests.get(url, headers=_HEADERS, timeout=timeout)
+        resp = requests.get(url, params=params, headers=_HEADERS, timeout=timeout)
     resp.raise_for_status()
-    root = ET.fromstring(resp.text)
-    ns_src = "{http://www.bing.com:80/news/search}Source"
-    items: list[dict] = []
-    for node in root.findall(".//item")[:15]:
-        raw_title = node.findtext("title") or ""
-        explicit_src = node.findtext(ns_src) or ""
-        title, source = _split_title_and_source(raw_title, explicit_src)
-        link = (node.findtext("link") or "").strip()
-        pub_date, ts = _parse_date(node.findtext("pubDate"))
-        snippet = _clean_html(node.findtext("description"))
-        if not title:
-            continue
-        items.append({
-            "title": title,
-            "source": source,
-            "pub_date": pub_date,
-            "timestamp": ts,
-            "link": link,
-            "snippet": snippet,
-            "lang": lang,
-            "engine": "bing_news_rss",
-        })
-    return items
+    root = ET.fromstring(resp.content)
+    terms = LOCAL_TERMS[lang]
+    hits = []
+    for node in root.findall(".//item"):
+        item = _parse_item(node, country, lang, engine)
+        if item:
+            text = (item["title"] + " " + item["snippet"]).lower().replace("a.i.", "ai")
+            if _matches(text, terms.ai) and _matches(text, getattr(terms, dimension)):
+                hits.append(item)
+    return hits
 
 
 def _dedup_and_rank(items: list[dict], top_k: int) -> list[dict]:
@@ -234,35 +264,21 @@ def search_country_news(
     profile = COUNTRY_BY_NAME[canonical]
     dim = DIMENSION_BY_KEY[dimension]
 
-    if custom_query.strip():
-        has_zh = bool(re.search(r"[\u4e00-\u9fff]", custom_query))
-        queries = [(custom_query.strip(), "zh" if has_zh else "en")]
-    else:
-        queries = build_search_queries(profile, dim)
+    queries = build_search_queries(profile, dim, custom_query)
 
     collected: list[dict] = []
     errors: list[str] = []
     used_queries: list[str] = []
 
-    for q, lang in queries:
-        used_queries.append(q)
-        try:
-            hits = _fetch_google_news_rss(q, lang=lang, timeout=timeout)
-            collected.extend(hits)
-        except Exception as e:
-            errors.append(f"google({lang}): {type(e).__name__}: {e}")
-        # 主语种已经拿到足够条目时，不必再多打一轮请求
-        if len(collected) >= top_k * 2:
+    for engine in ("google", "bing"):
+        for q, lang in queries:
+            used_queries.append(q)
+            try:
+                collected.extend(_fetch_rss(engine, profile, q, lang, dimension, timeout))
+            except (requests.RequestException, ET.ParseError) as e:
+                errors.append(f"{engine}({lang}): {type(e).__name__}")
+        if len(_dedup_and_rank(collected, top_k)) >= top_k:
             break
-
-    # 若 Google News RSS 结果不足，用更简洁的关键词查一次 Bing News RSS 兜底
-    if len(collected) < 2:
-        simple_q = f"{profile.en_name} AI {dim.key.replace('ai_', '')}"
-        used_queries.append(simple_q)
-        try:
-            collected.extend(_fetch_bing_news_rss(simple_q, lang="en", timeout=timeout))
-        except Exception as e:
-            errors.append(f"bing(en): {type(e).__name__}: {e}")
 
     ranked = _dedup_and_rank(collected, top_k=top_k)
     for it in ranked:
@@ -270,7 +286,7 @@ def search_country_news(
         it["dimension"] = dimension
         it["dimension_label"] = dim.label
 
-    if not ranked and errors:
+    if not ranked and len(errors) == len(used_queries):
         return err(
             f"{canonical}「{dim.label}」检索失败：{'；'.join(errors[:2])}",
             "network_error",
@@ -284,7 +300,7 @@ def search_country_news(
 
     if not ranked:
         return ok(
-            f"{canonical}「{dim.label}」本次公开新闻检索未命中结果，请如实标注缺口，不要编造。",
+            f"{canonical}「{dim.label}」未找到符合本国媒体和当地语言要求的报道。",
             t0,
             data=[],
             country=canonical,
